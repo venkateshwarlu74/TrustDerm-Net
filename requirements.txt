@@ -8,3 +8,4 @@ opencv-python>=5.0
 matplotlib>=3.11
 pillow>=12.3
 kaggle
+pydicom>=3.0

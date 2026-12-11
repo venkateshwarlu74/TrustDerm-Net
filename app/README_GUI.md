@@ -17,10 +17,10 @@ Loading the five models takes a few seconds. On a laptop processor (Intel Core i
 
 ## What you do
 
-1. Click **Open dermoscopic image…** and choose a JPG or PNG.
+1. Click **Open dermoscopic image…** and choose a JPG, PNG or **DICOM** file. For DICOM, age, sex and lesion site are filled in from the header (PatientAge, PatientSex, AnatomicRegionSequence or BodyPartExamined); check and correct them if needed.
 2. Optionally enter **age, sex and lesion site**. Leave them blank or "Unknown" if they aren't known; the model uses its learned "missing" tokens, as in the paper.
 3. Choose the **model**: the ensemble of the 5 fold students (the default), or a single fold.
-4. Click **Analyse**. **Save report…** writes a text report and the Grad-CAM image.
+4. Click **Analyse**. **Save report…** writes four files: a text report, the Grad-CAM image, an **HL7 FHIR R4** bundle (`.fhir.json`: DiagnosticReport with status "preliminary", Observations for triage, referral, class and concept probabilities, and a Device resource) and a **DICOM Secondary Capture** (`.dcm`) that joins the source study when the input was DICOM. Codes are local, not SNOMED CT or LOINC. On the command line add `--fhir OUT.json --dicom OUT.dcm`.
 
 ## What the app shows
 
@@ -57,9 +57,10 @@ Check (2026-11-16): on all 22 demo images it gives the triage and referral resul
 ## Files
 
 - `trustderm_gui.py`: the app. It uses `code\model.py`, `code\preprocess.py` and `code\data.py` unchanged.
+- `interop.py`: DICOM input and output (needs `pydicom`) and the HL7 FHIR report (standard library only).
 - `Run_TrustDerm_GUI.bat`: double-click launcher.
 - `trustderm_binary_gui.py` + `Run_TrustDerm_Binary_GUI.bat`: the benign/malignant-only app (see above).
-- It needs Python 3.11 or later with Tkinter, torch, torchvision, timm, OpenCV, Pillow, NumPy and pandas (see `requirements.txt`).
+- It needs Python 3.11 or later with Tkinter, torch, torchvision, timm, OpenCV, Pillow, NumPy and pandas, plus `pydicom` for DICOM (see `requirements.txt`).
 - The model weights go in `results\student_v1\ckpt\student_fold{0..4}.pt` (about 21 MB each) and the thresholds in `results\student_eval_v2\results\student_fold{0..4}.json`. Both come from the `weights` folder of the Zenodo deposit (https://doi.org/10.5281/zenodo.24216402): copy `student_foldK.pt` unchanged and rename `student_foldK_thresholds.json` to `student_foldK.json`.
 
 ## Possible extensions (not part of the paper)

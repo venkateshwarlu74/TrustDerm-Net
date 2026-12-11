@@ -4,9 +4,14 @@ concepts and a Grad-CAM map.
 
 Research prototype only. It is not a medical device and must not be used for diagnosis.
 
+Images may be ordinary files (JPEG, PNG, ...) or DICOM; for DICOM, age, sex and lesion site are read from the header.
+"Save report" writes a text report, the Grad-CAM image, a DICOM Secondary Capture of the result and an HL7 FHIR R4
+DiagnosticReport bundle (see interop.py).
+
 Usage:
   python app/trustderm_gui.py [--open IMAGE]       # open the window (optionally with an image)
   python app/trustderm_gui.py --cli IMAGE [--age 60 --sex male --site torso] [--model ens|0|1|2|3|4]
+                              [--fhir OUT.json] [--dicom OUT.dcm]
 """
 import argparse, json, sys, threading
 from pathlib import Path
@@ -23,6 +28,8 @@ from config import CLASSES, CONCEPTS, SITES          # noqa: E402
 from data import eval_tf                             # noqa: E402
 from model import build, probs_and_uncertainty       # noqa: E402
 from preprocess import SHORT, hair_removal, shades_of_gray   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import interop                                       # noqa: E402
 
 CKPT = ROOT / "results" / "student_v1" / "ckpt"
 THRESH = ROOT / "results" / "student_eval_v2" / "results"
@@ -56,9 +63,11 @@ class Predictor:
         self.tf = eval_tf(self.models[0].cfg["img_size"])
 
     @staticmethod
-    def preprocess(path):
-        """Same steps as the training cache: short side 448, hair removal, Shades of Gray, JPEG q95."""
-        img = cv2.imdecode(np.fromfile(str(path), np.uint8), cv2.IMREAD_COLOR)
+    def preprocess(path, img=None):
+        """Same steps as the training cache: short side 448, hair removal, Shades of Gray, JPEG q95.
+        DICOM files are decoded with pydicom; other files exactly as before."""
+        if img is None:
+            img, _ = interop.read_image_bgr(path)
         if img is None:
             raise ValueError(f"cannot read image: {path}")
         h, w = img.shape[:2]
@@ -69,7 +78,8 @@ class Predictor:
         return Image.fromarray(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
 
     def run(self, path, age=None, sex=-1, site=-1, which="ens"):
-        pil = self.preprocess(path)
+        bgr, ds = interop.read_image_bgr(path)
+        pil = self.preprocess(path, bgr)
         x = self.tf(pil).unsqueeze(0)
         meta = (torch.tensor([float("nan") if age is None else float(age)]),
                 torch.tensor([sex]), torch.tensor([site]))
@@ -84,7 +94,7 @@ class Predictor:
         crop = np.asarray(self.tf.transforms[1](self.tf.transforms[0](pil)))      # the 224 x 224 view the model saw
         return dict(p7=p7, p_mal=float(pm), u=float(u), concepts=c, t_mal=t_mal, tau=tau,
                     malignant_flag=bool(pm >= t_mal), refer=bool(u > tau), pred=int(p7.argmax()),
-                    image=crop, cam=np.mean(cams, 0), folds=idx)
+                    image=crop, cam=np.mean(cams, 0), folds=idx, dicom=ds)
 
     @staticmethod
     def _one(model, x, meta):
@@ -132,6 +142,25 @@ def report(r, path):
     lines += [f"  {CONCEPT_NAMES[c]:<28} {p:5.2f}  {'present' if p >= 0.5 else ''}" for c, p in zip(CONCEPTS, r["concepts"])]
     lines += ["", DISCLAIMER]
     return "\n".join(lines)
+
+
+def export(r, path, out_base, metadata_used=None):
+    """Write <base>.txt, <base>.cam.png, <base>.fhir.json and <base>.dcm; return the file names."""
+    out_base = Path(out_base)
+    txt = report(r, path)
+    cam = overlay(r["image"], r["cam"])
+    files = {"txt": out_base.with_suffix(".txt"), "png": out_base.with_suffix(".cam.png"),
+             "fhir": out_base.with_suffix(".fhir.json"), "dcm": out_base.with_suffix(".dcm")}
+    files["txt"].write_text(txt, encoding="utf-8")
+    Image.fromarray(cam).save(files["png"])
+    b = interop.fhir_bundle(r, NAMES, CLASSES, CONCEPT_NAMES, CONCEPTS, txt, interop.png_bytes(cam), str(path),
+                            r.get("dicom"), metadata_used)
+    files["fhir"].write_text(json.dumps(b, indent=1), encoding="utf-8")
+    try:
+        interop.write_dicom_sc(r, cam, files["dcm"], NAMES, CLASSES, r.get("dicom"), str(path))
+    except ImportError:
+        files.pop("dcm")          # pydicom not installed: DICOM output skipped
+    return files
 
 
 # ------------------------------------------------------------------------------------------------ GUI
@@ -249,12 +278,30 @@ def gui(start_image=None):
 
     def choose(p=None):
         p = p or filedialog.askopenfilename(title="Choose a dermoscopic image",
-                                            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff"), ("All", "*.*")])
+                                            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.dcm"),
+                                                       ("DICOM", "*.dcm"), ("All", "*.*")])
         if not p:
             return
         state["path"] = p
         file_lbl.configure(text=Path(p).name)
-        img = Image.open(p).convert("RGB")
+        try:
+            bgr, ds = interop.read_image_bgr(p)
+        except Exception as e:
+            messagebox.showerror("Image", f"Cannot read this file: {e}")
+            return
+        if bgr is None:
+            messagebox.showerror("Image", "Cannot read this file as an image.")
+            return
+        state["meta_src"] = {}
+        if ds is not None:      # DICOM: fill the patient fields from the header
+            age, sex, site, src = interop.dicom_metadata(ds)
+            age_var.set("" if age is None else f"{age:g}")
+            sex_var.set({0: "Male", 1: "Female"}.get(sex, "Unknown"))
+            site_var.set(SITES[site] if site >= 0 else "Unknown")
+            state["meta_src"] = src
+            file_lbl.configure(text=Path(p).name + "  (DICOM; patient data read from header: "
+                                    + (", ".join(src) if src else "none") + ")")
+        img = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
         img.thumbnail((300, 300))
         side = Image.new("RGB", (300, 300), (233, 236, 239))
         side.paste(img, ((300 - img.width) // 2, (300 - img.height) // 2))
@@ -321,9 +368,9 @@ def gui(start_image=None):
         p = filedialog.asksaveasfilename(defaultextension=".txt", initialfile=Path(state["path"]).stem + "_report.txt",
                                          filetypes=[("Text", "*.txt")])
         if p:
-            Path(p).write_text(report(state["result"], state["path"]), encoding="utf-8")
-            Image.fromarray(overlay(state["result"]["image"], state["result"]["cam"])).save(Path(p).with_suffix(".cam.png"))
-            status.configure(text=f"Saved {Path(p).name} and the Grad-CAM image.")
+            files = export(state["result"], state["path"], p, state.get("meta_src") or None)
+            status.configure(text="Saved " + ", ".join(f.name for f in files.values())
+                                  + " (text, Grad-CAM, FHIR DiagnosticReport, DICOM Secondary Capture).")
 
     def load():
         try:
@@ -347,12 +394,29 @@ def main():
     ap.add_argument("--site", choices=SITES)
     ap.add_argument("--model", default="ens", choices=["ens", "0", "1", "2", "3", "4"])
     ap.add_argument("--open", metavar="IMAGE", help="GUI: load this image and analyse it at start-up (for demos)")
+    ap.add_argument("--fhir", metavar="OUT.json", help="also write an HL7 FHIR R4 DiagnosticReport bundle")
+    ap.add_argument("--dicom", metavar="OUT.dcm", help="also write a DICOM Secondary Capture of the result")
     a = ap.parse_args()
     if not a.cli:
         return gui(a.open)
-    r = Predictor().run(a.cli, a.age, {"male": 0, "female": 1}.get(a.sex, -1),
-                        SITES.index(a.site) if a.site else -1, a.model)
-    print(report(r, a.cli))
+    age, sex, site = a.age, {"male": 0, "female": 1}.get(a.sex, -1), SITES.index(a.site) if a.site else -1
+    src = {}
+    if interop.is_dicom(a.cli):     # fields not given on the command line are read from the DICOM header
+        import pydicom
+        d_age, d_sex, d_site, d_src = interop.dicom_metadata(pydicom.dcmread(a.cli, stop_before_pixels=True))
+        if age is None and d_age is not None: age, src["age"] = d_age, d_src["age"]
+        if sex < 0 and d_sex >= 0: sex, src["sex"] = d_sex, d_src["sex"]
+        if site < 0 and d_site >= 0: site, src["site"] = d_site, d_src["site"]
+    r = Predictor().run(a.cli, age, sex, site, a.model)
+    txt = report(r, a.cli)
+    print(txt)
+    cam = overlay(r["image"], r["cam"])
+    if a.fhir:
+        b = interop.fhir_bundle(r, NAMES, CLASSES, CONCEPT_NAMES, CONCEPTS, txt, interop.png_bytes(cam), a.cli,
+                                r.get("dicom"), src or None)
+        Path(a.fhir).write_text(json.dumps(b, indent=1), encoding="utf-8")
+    if a.dicom:
+        interop.write_dicom_sc(r, cam, a.dicom, NAMES, CLASSES, r.get("dicom"), a.cli)
 
 
 if __name__ == "__main__":
